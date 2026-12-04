@@ -7,17 +7,20 @@
 # in pBTC (10^-12 BTC) per whole unit; every comparison and every amount
 # is computed with Python integers, so no float ever touches a price.
 #
-# Strategy, in short: long by default. The bot buys into each asset on its
-# first line and then holds through the ordinary few-percent chop, because
-# on 15-minute candles the alt/BTC ratio whipsaws far more than it trends
-# and every round trip costs 0.3% a side. It only exits on a wide, real
-# break: a trailing stop below the position's peak, or the close falling
-# clearly below its long moving average. After an exit it only re-enters
-# once the close is clearly back above that average. The bot mirrors the
-# replay's own accounting (fills at the next candle's open, 0.3% fee,
-# whole-position sells) so it always knows its BTC balance, its positions
-# and its total holdings exactly, and it never sends a buy the replay
-# would reject for insufficient BTC.
+# Strategy, in short: buy the dip, then hold. The bot waits for each asset
+# to trade a little under its own recent average — or, if no dip shows up,
+# for a fixed number of closes, never buying while the close sits above
+# that average — and then holds through the ordinary few-percent chop,
+# because on 15-minute candles the alt/BTC ratio whipsaws far more than
+# it trends and every round trip costs 0.3% a side. The only exit is a
+# wide trailing stop below the position's peak, which needs no history
+# and guards a falling market. There is no re-entry after an exit and no
+# second-guessing the average: the earlier version sold into a dip just
+# before a rally and bought back higher, which cost more than the exits
+# ever saved. The bot mirrors the replay's own accounting (fills at the
+# next candle's open, 0.3% fee, whole-position sells) so it always knows
+# its BTC balance, its positions and its total holdings exactly, and it
+# never sends a buy the replay would reject for insufficient BTC.
 
 import json
 import sys
@@ -26,10 +29,11 @@ SCALE = 10 ** 12
 STEP_MS = 15 * 60_000
 FEE_NUM, FEE_DEN = 9970, 10000
 BUY_PCT = 33
-TRAIL_BPS = 400
-MA_LEN = 72
-EXIT_BAND_BPS = 100
-REENTRY_BPS = 100
+TRAIL_BPS = 600
+DIP_BPS = 125
+DIP_LEN = 24
+ENTRY_DEADLINE = 72
+HARD_DEADLINE = 96
 ASSETS = ("ETH", "SOL", "RAY")
 HOLD = {"action": "hold"}
 
@@ -40,7 +44,7 @@ peak = {a: 0 for a in ASSETS}
 hist = {a: [] for a in ASSETS}
 latest = {a: None for a in ASSETS}
 holding = {a: False for a in ASSETS}
-seen_first = {a: False for a in ASSETS}
+bought = {a: False for a in ASSETS}
 btc = SCALE
 last_t = None
 
@@ -133,20 +137,29 @@ def sell(asset, t):
 
 def decide(asset, t, k):
     """The decision for one candle line. The trailing stop is checked first
-    and never waits for the moving average to warm up: a sharp fall in the
-    first hours must still exit."""
+    and never waits for any average to warm up: a sharp fall in the first
+    hours must still exit. Until the asset is bought, the bot looks for a
+    dip under its short average, and past the entry deadline it takes the
+    close only when the close is not sitting above that average — buying
+    a local high is what the deadline wait is for. A hard deadline buys
+    at the market no matter what, so a runaway trend can never leave the
+    asset unbought. Once bought the bot holds: no average exit, no
+    re-entry, no second trade on noise."""
     if (holding[asset] and peak[asset] > 0
             and k * 10000 < peak[asset] * (10000 - TRAIL_BPS)):
         return sell(asset, t)
-    if not seen_first[asset]:
-        seen_first[asset] = True
-        return buy(asset, t)
-    if len(hist[asset]) >= MA_LEN:
-        m = sum(hist[asset][-MA_LEN:]) // MA_LEN
-        if holding[asset] and k * 10000 < m * (10000 - EXIT_BAND_BPS):
-            return sell(asset, t)
-        if not holding[asset] and k * 10000 > m * (10000 + REENTRY_BPS):
+    if not bought[asset]:
+        n = len(hist[asset])
+        short = None
+        if n >= DIP_LEN:
+            short = sum(hist[asset][-DIP_LEN:]) // DIP_LEN
+        if short is not None and k * 10000 < short * (10000 - DIP_BPS):
+            bought[asset] = True
             return buy(asset, t)
+        if n >= ENTRY_DEADLINE:
+            if n >= HARD_DEADLINE or short is None or k <= short:
+                bought[asset] = True
+                return buy(asset, t)
     return HOLD
 
 
